@@ -1,4 +1,0 @@
-__pycache__/
-*.pyc
-.pytest_cache/
-test_emergent_nav_env.py
