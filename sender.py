@@ -9,6 +9,7 @@ produce N**M distinct joint messages.
 """
 
 import numpy as np
+import tensorflow as tf
 
 
 class Sender:
@@ -20,60 +21,63 @@ class Sender:
         epsilon=0.05,
         learning_rate=1e-3,
         batch_size=10,
-        rms_decay=0.9,
+        rms_rho=0.9,
         rms_epsilon=1e-10,
         seed=None,
     ):
 
         self.vocab_size = vocab_size
         self.epsilon = epsilon
-        self.learning_rate = learning_rate
         self.batch_size = batch_size
-        self.rms_decay = rms_decay
-        self.rms_epsilon = rms_epsilon
         self.rng = np.random.default_rng(seed)
 
-        #  paper leaves initialization unspecified. We use Glorot uniform
-        # weights, zero biases and RMSprop mean squares initialized to one
-        limit = np.sqrt(6 / (goal_size + vocab_size))
-        self.weights = self.rng.uniform(-limit, limit, (goal_size, vocab_size))
-        self.bias = np.zeros(vocab_size)
-        self._ms_weights = np.ones_like(self.weights)
-        self._ms_bias = np.ones_like(self.bias)
+        if seed is not None:
+            tf.keras.utils.set_random_seed(seed)
+
+        # Single linear layer
+        self.network = tf.keras.Sequential([
+            tf.keras.Input(shape=(goal_size,)),
+            tf.keras.layers.Dense(vocab_size),
+        ])
+
+        self.optimizer = tf.keras.optimizers.RMSprop(
+            learning_rate=learning_rate,
+            rho=rms_rho,
+            epsilon=rms_epsilon,
+        )
+
         self._batch = []
 
     def q_values(self, goal):
-        return goal @ self.weights + self.bias
+        return self.network(np.atleast_2d(goal)).numpy()[0]
 
     def select_action(self, goal, *, greedy=False):
         if not greedy and self.rng.random() < self.epsilon:
             return int(self.rng.integers(self.vocab_size))
+
         return int(np.argmax(self.q_values(goal)))
 
     def update(self, goal, message, reward):
-        """Called only at episode end, using the original goal and sent symbol.
-        Return the mean squared loss before the update, or None while filling.
-        """
+        """Called at the end of each episode."""
+
         self._batch.append((goal.copy(), message, reward))
         if len(self._batch) < self.batch_size:
             return None
 
-        goals, messages, rewards = zip(*self._batch)
-        goals = np.stack(goals)
-        values = self.q_values(goals)
-        rows = np.arange(self.batch_size)
-        errors = values[rows, messages] - rewards
+        goals, messages, rewards = map(np.array, zip(*self._batch))
+        rewards = rewards.astype(np.float32)
+        # L = mean((R_T - Q(c, m))²)
+        with tf.GradientTape() as tape:
+            values = tf.gather(
+                self.network(goals), messages, batch_dims=1
+            )
+            loss = tf.reduce_mean((values - rewards) ** 2)
+        gradients = tape.gradient(
+            loss, self.network.trainable_variables
+        )
+        self.optimizer.apply_gradients(
+            zip(gradients, self.network.trainable_variables)
+        )
 
-        # L = mean((Q(c, m) - R_T)^2)
-        grad_q = np.zeros_like(values)
-        grad_q[rows, messages] = 2 * errors / self.batch_size
-        self._rmsprop(self.weights, goals.T @ grad_q, self._ms_weights)
-        self._rmsprop(self.bias, grad_q.sum(axis=0), self._ms_bias)
         self._batch.clear()
-        return float(np.mean(errors**2))
-
-    def _rmsprop(self, parameter, gradient, mean_square):
-        """Uncentered RMSprop"""
-        mean_square *= self.rms_decay
-        mean_square += (1 - self.rms_decay) * gradient**2
-        parameter -= self.learning_rate * gradient / np.sqrt(mean_square + self.rms_epsilon)
+        return float(loss)

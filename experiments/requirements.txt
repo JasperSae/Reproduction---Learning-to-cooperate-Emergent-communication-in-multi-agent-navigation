@@ -1,0 +1,8 @@
+# Tested with Python 3.11
+numpy==1.26.4
+gymnasium==1.4.0
+pandas==3.0.6
+matplotlib==3.11.2
+numba==0.68.1
+tensorflow==2.18.1
+keras==3.16.0

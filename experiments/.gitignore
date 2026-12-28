@@ -1,0 +1,6 @@
+.cache/
+__pycache__/
+reruns/
+plots/
+.DS_Store
+.venv/

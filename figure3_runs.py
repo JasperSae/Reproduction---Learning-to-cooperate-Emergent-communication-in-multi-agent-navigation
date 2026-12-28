@@ -60,8 +60,9 @@ def save_weights(run_id, senders, receiver):
     """Keep the final policies together by run ID and Sender position."""
     RESULTS.mkdir(exist_ok=True)
     for i, sender in enumerate(senders):
+        weights, bias = sender.network.get_weights()
         np.savez(RESULTS / f"run_{run_id}_sender_{i}.npz",
-                 weights=sender.weights, bias=sender.bias)
+                 weights=weights, bias=bias)
     receiver.network.save_weights(RESULTS / f"run_{run_id}_receiver.weights.h5")
 
 
