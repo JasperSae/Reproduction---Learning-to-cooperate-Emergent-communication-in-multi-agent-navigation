@@ -1,17 +1,12 @@
-"""Shared paths and settings for the two navigation experiments."""
+"""Shared paths and settings for the navigation grid."""
 
 import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results"  # Saved checkpoints, always read-only.
-RERUNS = ROOT / "reruns"  # Fresh training with the TensorFlow agents.
+RERUNS = ROOT / "reruns"
 OUTPUT = ROOT / "plots"
-EXPERIMENTS = {"original": 0.05, "low_exploration": 0.01}
-SEEDS = [1542, 1642, 1742, 1842, 1942]
-GAMMA = 0.8
-LEARNING_RATE = 0.0005
 
 # Allow calls from either the repository root or this directory.
 sys.path.insert(0, str(ROOT.parent))
@@ -39,6 +34,8 @@ def transitions(walls):
 
 def add_seed_options(parser):
     """Reuse the same seed selection for training and plotting."""
+    # Accept the original grid command as well as a command with only flags.
+    parser.add_argument("experiment", nargs="?", choices=["grid"], default="grid")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--seeds", nargs="+", type=int, help="Explicit seeds, e.g. --seeds 42 142")
     group.add_argument("--num-seeds", type=int, help="Number of seeds spaced 100 apart")
@@ -46,7 +43,7 @@ def add_seed_options(parser):
 
 def seed_selection(args, parser):
     """Keep distinct seed lists in separate folders to avoid reusing unrelated run IDs."""
-    default = [42] if args.experiment == "grid" else SEEDS
+    default = [42]
     seeds = args.seeds or default
     if args.num_seeds is not None:
         seeds = [default[0] + 100 * i for i in range(args.num_seeds)]

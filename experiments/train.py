@@ -1,39 +1,12 @@
-"""Train or resume a single experiment. Each worker owns a complete run."""
+"""Train or resume a navigation grid. Each worker owns a complete run."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
-from config import (
-    EXPERIMENTS,
-    GAMMA,
-    LEARNING_RATE,
-    RERUNS,
-    SEEDS,
-    transitions,
-    add_seed_options,
-    seed_selection,
-)
+from config import RERUNS, transitions, add_seed_options, seed_selection
 from numba_training import INFORMED, RANDOM, TEAM, simulate
 import numpy as np
 import pandas as pd
-
-
-def plan(name, seeds=None):
-    """Select the same teams, baselines and row order as the reference Figure 3 plan."""
-    import figure3_runs
-
-    if name == "grid":
-        # Reuse the complete reference grid, including its two receiver baselines.
-        return figure3_runs.plan(seeds=seeds if seeds is not None else figure3_runs.SEEDS)
-
-    epsilon = EXPERIMENTS[name]
-    rows = figure3_runs.plan(gammas=[GAMMA], seeds=seeds if seeds is not None else SEEDS)
-    selected = rows[
-        (rows.learning_rate == LEARNING_RATE)
-        & (rows.epsilon_r == epsilon)
-        & ((rows.epsilon_s == epsilon) | (rows.C == 0))
-    ]
-    return selected.reset_index(drop=True)
 
 
 def initialize(cfg):
@@ -124,7 +97,6 @@ def train(rows, selected, data, workers):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", choices=[*EXPERIMENTS, "grid"])
     add_seed_options(parser)
     parser.add_argument("--workers", type=int, default=8, help="Maximum concurrent CPU runs")
     parser.add_argument("--start", type=int, default=0, help="First run ID, starting at zero")
@@ -134,7 +106,9 @@ if __name__ == "__main__":
     parser.add_argument("--preview", action="store_true", help="Show the plan without training")
     args = parser.parse_args()
     seeds, folder = seed_selection(args, parser)
-    rows = plan(args.experiment, seeds)
+    from figure3_runs import plan
+
+    rows = plan(seeds=seeds)
     if (
         not 0 <= args.start < len(rows)
         or args.workers < 1

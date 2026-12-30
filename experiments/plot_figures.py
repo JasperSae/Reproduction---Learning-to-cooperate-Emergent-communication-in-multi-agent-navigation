@@ -1,7 +1,8 @@
 """Generate Figures 3–6 from the saved model parameters, without training."""
 
 import argparse
-from config import EXPERIMENTS, RESULTS, RERUNS, OUTPUT, transitions, add_seed_options, seed_selection
+from shutil import copyfile
+from config import RERUNS, OUTPUT, transitions, add_seed_options, seed_selection
 from emergent_nav_env import LAYOUTS, EmergentNavEnv
 import numpy as np
 import pandas as pd
@@ -30,7 +31,9 @@ plt.rcParams.update(
 
 
 def read(data, i):
-    with np.load(data / f"{i:03d}.npz") as z:
+    # Separate seed folders can both contain a checkpoint named 000.npz.
+    path = data[i] if isinstance(data, dict) else data / f"{i:03d}.npz"
+    with np.load(path) as z:
         return {key: z[key] for key in z.files}
 
 
@@ -83,12 +86,24 @@ def board(ax, layout, colors=None, labels=None):
             ax.text(c + 0.5, r + 0.5, labels[i], ha="center", va="center", fontsize=9)
 
 
+def bootstrap95(values):
+    """Pointwise percentile intervals, resampling whole rows together."""
+    values = np.asarray(values)
+    if len(values) <= 2:
+        # Exact bootstrap endpoints for two seeds. One observation has no spread.
+        return values.min(axis=0), values.max(axis=0)
+    rng = np.random.default_rng(9482)
+    weights = rng.multinomial(len(values), np.full(len(values), 1 / len(values)), 10000)
+    return np.percentile(weights @ values / len(values), [2.5, 97.5], axis=0)
+
+
 def learning(rows, steps):
-    """Figure 3. Average teams within each seed before computing standard errors."""
+    """Figure 3. Average teams within each seed before bootstrapping seeds."""
     curves = rows.groupby(["layout", "method", "seed"])[list(steps)].mean()
     teams = rows[rows.C > 0]
     scores = teams.groupby(["layout", "seed", "C"]).score.mean()
-    maxima = rows.groupby("layout").maximum.first()
+    # All teams have the same discount factors, weighted equally.
+    maxima = rows.groupby("layout").maximum.mean()
     colors = ["#003ba8", "#036dab", "#148ca4", "#5aa9bd", "#92bbd7", "#49a343", "#eb1749"]
     methods = [f"{i}S-1R" for i in range(1, 6)] + ["Random", "Q-learning"]
     styles = ["-", "--", "-.", ":", "-", "-", "-"]
@@ -107,8 +122,8 @@ def learning(rows, steps):
             mean = sample.mean().values
             top.plot(x, mean, style, color=color, label=method, lw=1.35)
             if len(sample) > 1:
-                error = sample.sem().values
-                top.fill_between(x, mean - error, mean + error, color=color, alpha=0.16)
+                lo, hi = bootstrap95(sample)
+                top.fill_between(x, lo, hi, color=color, alpha=0.16)
         top.axhline(maxima[layout], color="#555555", label="Max", lw=1.35)
         top.set(xlim=(0, 12), xticks=[0, 4, 8, 12], ylim=(0, max(0.82, maxima.max() + 0.05)))
 
@@ -126,10 +141,11 @@ def learning(rows, steps):
                     ms=4,
                     label="Other environments" if not bottom.lines else None,
                 )
+        lo, hi = bootstrap95(sample)
         bottom.errorbar(
             pos,
             sample.mean(),
-            yerr=sample.sem() if len(sample) > 1 else None,
+            yerr=[sample.mean() - lo, hi - sample.mean()] if len(sample) > 1 else None,
             fmt="o-",
             color="#176db3",
             ms=5,
@@ -151,6 +167,11 @@ def learning(rows, steps):
             ncol=len(labels),
             frameon=False,
         )
+    if rows.seed.nunique() > 1:
+        note = "95% bootstrap intervals across seeds"
+        if rows.seed.nunique() == 2:
+            note += " (two seeds, equal to their range)"
+        f.text(.5, .012, note, ha="center", fontsize=9)
     return f
 
 
@@ -170,12 +191,13 @@ def actions(z, msg, n):
 
 
 def select(rows):
-    """Use the median-scoring seed for each team in Figures 4 and 5."""
+    """Best individual normalized training return across all available runs."""
+    rows = rows[rows.C > 0].sort_values(["score", "seed"], ascending=[False, True], kind="stable")
     selected = {}
     for layout in LAYOUTS:
         for m, n in [(1, 3), (1, 4), (1, 9), (2, 2)]:
-            group = rows[(rows.layout == layout) & (rows.M == m) & (rows.N == n) & (rows.C > 0)]
-            selected[layout, m, n] = group.sort_values(["score", "seed"]).index[len(group) // 2]
+            group = rows[(rows.layout == layout) & (rows.M == m) & (rows.N == n)]
+            selected[layout, m, n] = group.index[0]
     return selected
 
 
@@ -242,7 +264,8 @@ def evaluate_five(data, row):
     z = read(data, row.Index)
     ids = messages(z)
     env = EmergentNavEnv(row.layout, 5, 2, row.gamma)
-    rng = np.random.default_rng([91377, row.Index])
+    # Keep test episodes identical when plotting a seed alone or in a joint grid.
+    rng = np.random.default_rng([91377, row.seed, list(LAYOUTS).index(row.layout), round(10 * row.gamma)])
     goals = rng.choice([5 * r + c for r, c in env.goals], size=1000)
     limits = rng.geometric(1 - row.gamma, len(goals))
     # Enumerate 32 binary messages and the corresponding greedy grid transitions.
@@ -269,39 +292,25 @@ def evaluate_five(data, row):
     records = []
     for i, bit in enumerate(bits):
         flipped = original_codes ^ bit
-        replaced = np.where(rng.integers(0, 2, len(goals)) == 1, flipped, original_codes)
-        for rule, changed in [("uniform", replaced), ("flip", flipped)]:
-            score = success(changed)
-            records.append(
-                dict(
-                    run=row.Index,
-                    layout=row.layout,
-                    seed=row.seed,
-                    sender=i + 1,
-                    rule=rule,
-                    baseline=baseline,
-                    modified=score,
-                    drop_pct=100 * (1 - score / baseline),
-                )
-            )
+        score = success(flipped)
+        records.append(dict(run=row.Index, layout=row.layout, seed=row.seed, gamma=row.gamma,
+                            sender=i + 1, baseline=baseline, modified=score,
+                            drop_pct=100 * (1 - score / baseline)))
     return records
 
 
 def scramble(data, rows, out):
-    """Figure 6. Rank senders within each model, then bootstrap across models."""
+    """Flip one binary symbol, rank within models and bootstrap whole models."""
     records = []
-    for row in rows.loc[rows.M == 5, ["layout", "seed", "gamma"]].itertuples():
+    for row in rows.loc[rows.M == 5, ["layout", "seed", "gamma", "N"]].itertuples():
+        if row.N != 2:
+            raise ValueError("Figure 6 requires a binary vocabulary")
         records.extend(evaluate_five(data, row))
     df = pd.DataFrame(records)
-    df["rank"] = df.groupby(["rule", "run"]).drop_pct.rank(ascending=False, method="first").astype(int)
+    df["rank"] = df.groupby("run").drop_pct.rank(ascending=False, method="first").astype(int)
     df.to_csv(out / "scrambling.csv", index=False)
-    # Keep both interventions in the CSV, plot uniform replacement only.
-    uniform = df[df.rule == "uniform"]
-    matrix = uniform.pivot(index="run", columns="rank", values="drop_pct").to_numpy()
-    rng = np.random.default_rng(9482)
-    boot = matrix[rng.integers(0, len(matrix), (10000, len(matrix)))].mean(axis=1)
-    lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
-    return matrix.mean(axis=0), lo, hi
+    matrix = df.pivot(index="run", columns="rank", values="drop_pct").to_numpy()
+    return matrix.mean(axis=0), *bootstrap95(matrix)
 
 
 def bars(stats):
@@ -322,20 +331,65 @@ def bars(stats):
     ax.set_xticks(range(1, 6))
     ax.set_xlabel("Sender rank by performance drop", labelpad=7)
     ax.set_ylabel("Drop in performance (%)", labelpad=7)
+    ax.set_title("Single-bit flips · 95% bootstrap intervals across models", fontsize=10)
     ax.set_ylim(0, max(10, np.ceil(hi.max() / 5) * 5 + 3))
     return f
 
 
-def export(folder, out, settings=None):
-    """Regenerate the four figures and their source tables without modifying checkpoints."""
-    data = folder / "data"
-    rows, steps = load(folder, settings)
+def paper_grid(seeds, folder, final):
+    """Use a joint plan if present, otherwise combine separate completed grids."""
+    source = RERUNS / folder / "grid"
+    if (source / "data/plan.csv").exists():
+        folders = [source]
+    else:
+        folders = [RERUNS / ("" if seed == 42 else f"seeds-{seed}") / "grid" for seed in seeds]
+    frames, paths = [], {}
+    for folder in folders:
+        frame, steps = load(folder)
+        frame["checkpoint"] = frame.index
+        offset = len(paths)
+        paths.update({offset+i: folder / "data" / f"{i:03d}.npz" for i in frame.index})
+        frames.append(frame)
+    rows = pd.concat(frames, ignore_index=True)
+    team = ["layout", "method", "M", "N", "C", "gamma"]
+    settings = team + ["learning_rate", "epsilon_s", "epsilon_r"]
+    # Baselines have no sender epsilon. Retain them as independent groups.
+    groups = rows.groupby(settings, dropna=False)
+    if (set(rows.seed) != set(seeds) or len(rows) != 6210 * len(seeds)
+            or groups.ngroups != 6210 or not groups.seed.nunique().eq(len(seeds)).all()
+            or not rows.steps_total.eq(20_000_000).all() or not rows.log_every.eq(100_000).all()):
+        raise ValueError("Expected complete matching 20M-step grids for the requested seeds")
+    means = groups.score.mean().reset_index()
+    winners = means.loc[means.groupby(team).score.idxmax(), settings]
+    chosen = rows.loc[pd.MultiIndex.from_frame(rows[settings]).isin(pd.MultiIndex.from_frame(winners))]
+    if len(chosen) != 360 * len(seeds):
+        raise ValueError("Expected 120 teams and baselines per gamma per seed")
+    out = OUTPUT / "grid" / "-".join(map(str, seeds))
+    # Match the spacing of the paper's training curves (four 100k bins).
+    window = steps[3::4]
+    means = chosen[list(steps)].to_numpy().reshape(len(chosen), -1, 4).mean(axis=2)
+    chosen = chosen.drop(columns=list(steps))
+    chosen[window] = means
+    # Figures 4–5 search the full grid, independently of the winners for 3 and 6.
+    render(paths, chosen, window, out, rows)
+    if final:
+        destination = OUTPUT / "final"
+        destination.mkdir(exist_ok=True)
+        for number in range(3, 7):
+            name = f"figure{number}.png"
+            copyfile(out / name, destination / name)
+        print(f"Updated final plots in {destination}")
+
+
+def render(data, rows, steps, out, examples):
     out.mkdir(exist_ok=True, parents=True)
-    rows.loc[:, :"score"].to_csv(out / "runs.csv", index_label="run")
-    selected = select(rows)
-    rows.loc[list(selected.values()), ["layout", "M", "N", "seed", "score"]].to_csv(
-        out / "selected_policies.csv", index_label="run"
-    )
+    rows.drop(columns=list(steps)).to_csv(out / "runs.csv", index_label="run")
+    selected = select(examples)
+    policies = examples.loc[list(selected.values())]
+    columns = ["layout", "M", "N", "seed", "gamma", "learning_rate", "epsilon_s", "epsilon_r", "score"]
+    if "checkpoint" in policies:
+        columns.insert(0, "checkpoint")
+    policies[columns].to_csv(out / "selected_policies.csv", index_label="run")
     plots = [
         learning(rows, steps),
         sender_maps(data, selected),
@@ -346,105 +400,10 @@ def export(folder, out, settings=None):
         plot.savefig(out / f"figure{number}.png", dpi=220, bbox_inches="tight", pad_inches=0.09)
         plt.close(plot)
     print(f"Figures 3–6 saved in {out}")
-    return rows, steps
-
-
-def compare(old, new, steps, out):
-    """Pair the same layout, team and seed across the two exploration rates."""
-    keys = [
-        "layout",
-        "seed",
-        "method",
-        "M",
-        "N",
-        "C",
-        "gamma",
-        "learning_rate",
-        "steps_total",
-        "log_every",
-        "hidden_size",
-        "batch_size",
-    ]
-    pd.testing.assert_frame_equal(old[keys], new[keys])
-    paired = old[keys].copy()
-    for col in ["epsilon_s", "epsilon_r", "maximum", "raw", "score", "episodes"]:
-        paired[col + "_original"] = old[col]
-        paired[col + "_low"] = new[col]
-        if col not in ("epsilon_s", "epsilon_r"):
-            paired[col + "_difference"] = new[col] - old[col]
-    paired.to_csv(out / "paired_results.csv", index_label="run")
-    capacities = sorted(old.loc[old.C > 0, "C"].unique())
-    f, axes = plt.subplots(2, 5, figsize=(16, 7.2), sharey="row")
-    f.subplots_adjust(left=0.055, right=0.985, top=0.78, bottom=0.16, hspace=0.48, wspace=0.13)
-    f.text(0.055, 0.935, "Lower exploration during training", fontsize=19, weight="bold")
-    seeds = old.seed.nunique()
-    label = "1 matched seed" if seeds == 1 else f"{seeds} matched seeds"
-    f.text(0.055, 0.884, f"{label}  ·  22 communicating teams per layout  ·  γ = 0.8", fontsize=11)
-    colors = ["#255ba9", "#c45310"]
-    labels = ["Original ε = 0.05", "Lower ε = 0.01"]
-    for version, df in enumerate([old, new]):
-        color = colors[version]
-        teams = df[df.C > 0]
-        series = teams.groupby(["layout", "seed"])[list(steps)].mean()
-        cap = teams.groupby(["layout", "seed", "C"]).score.mean()
-        for i, layout in enumerate(LAYOUTS):
-            top, bot = axes[:, i]
-            curves = series.loc[layout]
-            y = curves.mean().values
-            x = steps / 1e6
-            top.plot(x, y, color=color, lw=1.65)
-            if seeds > 1:
-                err = curves.sem().values
-                top.fill_between(x, y - err, y + err, color=color, alpha=0.16)
-            if version == 0:
-                top.axhline(
-                    teams[teams.layout == layout].maximum.iloc[0], color="#465765", lw=1, ls="--"
-                )
-            vals = cap.loc[layout].unstack()[capacities]
-            bot.errorbar(
-                np.arange(len(capacities)) + 0.06 * (2 * version - 1),
-                vals.mean(),
-                yerr=vals.sem() if seeds > 1 else None,
-                color=color,
-                marker=["o", "s"][version],
-                ms=4,
-                lw=1.4,
-                capsize=2,
-                elinewidth=1,
-            )
-            top.set_title(TITLES[i], pad=9, fontsize=12)
-            top.set(xticks=[0, 4, 8, 12], xlim=(0, 12), ylim=(0.10, 0.79))
-            bot.set_xticks(range(len(capacities)), capacities, fontsize=8)
-            for a in [top, bot]:
-                a.grid(axis="y", color="#dee6ed", lw=0.8)
-                a.set_axisbelow(True)
-    handles = [
-        Line2D([], [], color=c, marker=m, lw=2, label=label) for c, m, label in zip(colors, "os", labels)
-    ]
-    handles.append(Line2D([], [], color="#465765", ls="--", label="Optimal return"))
-    f.legend(handles=handles, loc="upper right", bbox_to_anchor=(0.99, 0.966), ncol=3, frameon=False)
-    axes[0, 0].set_ylabel("Raw success rate")
-    axes[1, 0].set_ylabel("Normalized return")
-    axes[0, 2].set_xlabel("Training steps (millions)")
-    axes[1, 2].set_xlabel("Communication capacity C")
-    f.text(
-        0.055,
-        0.032,
-        "Team means above and normalized scores over the final million steps below."
-        + (" Bands and bars show ±1 standard error across seeds." if seeds > 1 else ""),
-        fontsize=10,
-        color="#465765",
-    )
-    f.savefig(out / "comparison.png", dpi=200, bbox_inches="tight", pad_inches=0.14)
-    plt.close(f)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", nargs="?", choices=[*EXPERIMENTS, "grid", "both"], default="both")
-    parser.add_argument(
-        "--rerun", action="store_true", help="Plot fresh training instead of saved results"
-    )
     add_seed_options(parser)
     parser.add_argument(
         "--settings",
@@ -453,22 +412,15 @@ if __name__ == "__main__":
         metavar=("GAMMA", "RATE", "EPS_S", "EPS_R"),
         help="Select one hyperparameter combination from the grid",
     )
+    parser.add_argument("--final", action="store_true", help="Refresh plots/final from complete grids")
     args = parser.parse_args()
-    _, folder = seed_selection(args, parser)
-    if args.experiment == "grid":
-        settings = args.settings or [0.8, 0.0005, 0.05, 0.05]
-        tag = "_".join(map(str, settings))
-        export(RERUNS / folder / "grid", OUTPUT / "reruns" / folder / "grid" / tag, settings)
+    seeds, folder = seed_selection(args, parser)
+    if args.settings:
+        if args.final:
+            parser.error("--final requires a complete grid without --settings")
+        source = RERUNS / folder / "grid"
+        rows, steps = load(source, args.settings)
+        tag = "_".join(map(str, args.settings))
+        render(source / "data", rows, steps, OUTPUT / "reruns" / folder / "grid" / tag, rows)
     else:
-        if args.settings:
-            parser.error("--settings is only valid for grid")
-        if not args.rerun and (args.seeds or args.num_seeds is not None):
-            parser.error("Use --rerun to plot training with custom seeds.")
-        source = RERUNS if args.rerun else RESULTS
-        out = OUTPUT / source.name / folder
-        if args.experiment == "both":
-            original, steps = export(source / folder / "original", out / "original")
-            low, _ = export(source / folder / "low_exploration", out / "low_exploration")
-            compare(original, low, steps, out)
-        else:
-            export(source / folder / args.experiment, out / args.experiment)
+        paper_grid(seeds, folder, args.final)
