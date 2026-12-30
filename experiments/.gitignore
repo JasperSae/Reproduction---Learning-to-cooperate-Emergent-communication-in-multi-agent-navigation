@@ -5,11 +5,8 @@ plots/*
 !plots/final/
 plots/final/*
 !plots/final/figure[3-6].png
-!plots/grid/
-plots/grid/*
-!plots/grid/[0-9]*/
-plots/grid/*/*
-!plots/grid/*/figure[3-6].png
-plots/grid/*-*/
+!plots/intermediate/
+plots/intermediate/*/*
+!plots/intermediate/*/figure3_*.png
 .DS_Store
 .venv/

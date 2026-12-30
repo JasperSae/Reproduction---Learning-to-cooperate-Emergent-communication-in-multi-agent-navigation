@@ -336,7 +336,29 @@ def bars(stats):
     return f
 
 
-def paper_grid(seeds, folder, final):
+def intermediate_figures(rows, steps):
+    """Plot each seed and setting separately before hyperparameter selection."""
+    keys = ["seed", "gamma", "learning_rate", "epsilon_r"]
+    for (seed, gamma, rate, er), group in rows.groupby(keys):
+        out = OUTPUT / "intermediate" / str(seed)
+        out.mkdir(parents=True, exist_ok=True)
+        for es in sorted(group.epsilon_s.dropna().unique()):
+            # Random and informed baselines have no sender exploration rate.
+            runs = group[(group.epsilon_s == es) | (group.C == 0)]
+            if len(runs) != 120 or (runs.C == 0).sum() != 10:
+                raise ValueError(f"Incomplete configuration for seed {seed}")
+            fig = learning(runs, steps)
+            fig.suptitle(
+                f"Seed {seed}    ·    γ = {gamma}    ·    η = {rate}    ·    εs = {es}    ·    εr = {er}",
+                y=1.04, weight="bold",
+            )
+            name = f"figure3_g{gamma}_lr{rate}_s{es}_r{er}.png"
+            fig.savefig(out / name, dpi=135, bbox_inches="tight")
+            plt.close(fig)
+    print(f"Saved individual Figure 3 plots under {OUTPUT / 'intermediate'}")
+
+
+def paper_grid(seeds, folder, final, intermediate):
     """Use a joint plan if present, otherwise combine separate completed grids."""
     source = RERUNS / folder / "grid"
     if (source / "data/plan.csv").exists():
@@ -359,6 +381,9 @@ def paper_grid(seeds, folder, final):
             or groups.ngroups != 6210 or not groups.seed.nunique().eq(len(seeds)).all()
             or not rows.steps_total.eq(20_000_000).all() or not rows.log_every.eq(100_000).all()):
         raise ValueError("Expected complete matching 20M-step grids for the requested seeds")
+    if intermediate:
+        intermediate_figures(rows, steps)
+        return
     means = groups.score.mean().reset_index()
     winners = means.loc[means.groupby(team).score.idxmax(), settings]
     chosen = rows.loc[pd.MultiIndex.from_frame(rows[settings]).isin(pd.MultiIndex.from_frame(winners))]
@@ -405,22 +430,22 @@ def render(data, rows, steps, out, examples):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_seed_options(parser)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--intermediate", action="store_true", help="Save all 54 Figure 3 plots per seed")
+    mode.add_argument(
         "--settings",
         type=float,
         nargs=4,
         metavar=("GAMMA", "RATE", "EPS_S", "EPS_R"),
         help="Select one hyperparameter combination from the grid",
     )
-    parser.add_argument("--final", action="store_true", help="Refresh plots/final from complete grids")
+    mode.add_argument("--final", action="store_true", help="Refresh plots/final from complete grids")
     args = parser.parse_args()
     seeds, folder = seed_selection(args, parser)
     if args.settings:
-        if args.final:
-            parser.error("--final requires a complete grid without --settings")
         source = RERUNS / folder / "grid"
         rows, steps = load(source, args.settings)
         tag = "_".join(map(str, args.settings))
         render(source / "data", rows, steps, OUTPUT / "reruns" / folder / "grid" / tag, rows)
     else:
-        paper_grid(seeds, folder, args.final)
+        paper_grid(seeds, folder, args.final, args.intermediate)
